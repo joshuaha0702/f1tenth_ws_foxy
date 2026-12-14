@@ -30,7 +30,9 @@ class SpatioTemporalScanFilter:
 
     def __init__(self, num_bins=NUM_FEATURES, fov_min=FOV_MIN, fov_max=FOV_MAX,
                  a=6.0, b=2.2, alpha=0.85, jump_thresh=1.2, max_barrier_dist=3.2,
-                 min_overflow_dist=4.5, max_obstacle_width=30, **kwargs):
+                 min_overflow_dist=4.5, max_obstacle_width=30,
+                 use_kalman=True, kalman_q=0.08, kalman_r=0.01,
+                 kalman_gate=1.5, kalman_max_hold=4, **kwargs):
         self.num_bins = num_bins
         self.fov_min = fov_min
         self.fov_max = fov_max
@@ -38,11 +40,46 @@ class SpatioTemporalScanFilter:
         self.max_barrier_dist = float(max_barrier_dist)    # 배리어로 인정 가능한 최대 거리 (m)
         self.min_overflow_dist = float(min_overflow_dist)  # 월담 외벽으로 인정할 최소 도달 거리 (m)
         self.max_obstacle_width = int(max_obstacle_width)  # 선행차/장애물로 판단할 최대 빔 너비
+        self.use_kalman = bool(use_kalman)
+        self.kalman_q = float(kalman_q)
+        self.kalman_r = float(kalman_r)
+        self.kalman_gate = float(kalman_gate)
+        self.kalman_max_hold = int(kalman_max_hold)
         self.angles = np.linspace(fov_min, fov_max, num_bins)
+        self._kf_x = None
+        self._kf_p = None
+        self._kf_consec_far = None
 
     def reset(self):
-        """에피소드 시작/정지 시 필터 상태 초기화 (단일 프레임 처리로 무상태)."""
-        pass
+        """에피소드 시작/정지 시 칼만 필터 상태 초기화."""
+        self._kf_x = None
+        self._kf_p = None
+        self._kf_consec_far = None
+
+    def _kalman_gating(self, z: np.ndarray) -> np.ndarray:
+        """비대칭 칼만 게이팅: 가까워질 때는 즉시 추종(K=1), 배리어->외벽 폭등만 최대 max_hold 프레임 홀드."""
+        if self._kf_x is None or len(self._kf_x) != len(z):
+            self._kf_x = z.copy()
+            self._kf_p = np.full_like(z, 0.1)
+            self._kf_consec_far = np.zeros(len(z), dtype=np.int32)
+            return self._kf_x.copy()
+
+        x_pred = self._kf_x
+        p_pred = self._kf_p + self.kalman_q
+        e = z - x_pred
+
+        is_jump = (x_pred < self.max_barrier_dist) & (z >= self.min_overflow_dist) & (e > self.kalman_gate)
+        self._kf_consec_far = np.where(is_jump, self._kf_consec_far + 1, 0)
+        hold = is_jump & (self._kf_consec_far <= self.kalman_max_hold)
+
+        k_gain = p_pred / (p_pred + self.kalman_r)
+        k_gain = np.where(e < 0.0, 1.0, k_gain)
+        k_gain = np.where(hold, 0.0, k_gain)
+
+        self._kf_x = x_pred + k_gain * e
+        self._kf_p = (1.0 - k_gain) * p_pred
+        self._kf_consec_far = np.where(is_jump & ~hold, 0, self._kf_consec_far)
+        return self._kf_x.copy()
 
     def _is_narrow_obstacle(self, filt: np.ndarray, idx: int, dist_tol: float = 0.4) -> bool:
         """Condition 3: idx가 좁은 장애물(선행차 등 <= max_obstacle_width 빔)에 속하는지 판별."""
@@ -67,15 +104,14 @@ class SpatioTemporalScanFilter:
         # 1. Forward Scan: Positive Edge (_|) 감지 후 Negative Edge (|_) 탐색
         i = 1
         while i < n - 1:
-            # Condition 3 우선 판단: 점프 직전 값이 좁은 장애물(앞차 등 <= 30빔)이면 스킵
-            if self._is_narrow_obstacle(filt, i - 1):
-                i += 1
-                continue
-
-            # Condition 1 판단: 배리어(< max_barrier_dist)에서 일정 거리(>= min_overflow_dist) 이상 외벽으로 폭등 시
+            # Condition 1: 배리어(< max_barrier_dist)에서 일정 거리(>= min_overflow_dist) 이상 외벽으로 폭등 시
             if (filt[i] - filt[i - 1] > self.jump_thresh
                     and filt[i - 1] < self.max_barrier_dist
                     and filt[i] >= self.min_overflow_dist):
+                # Condition 3: 점프 직전 값이 좁은 장애물(앞차 등 <= 30빔)이면 스킵
+                if self._is_narrow_obstacle(filt, i - 1):
+                    i += 1
+                    continue
                 start_idx = i
                 r_left = filt[i - 1]
                 end_idx = None
@@ -97,18 +133,20 @@ class SpatioTemporalScanFilter:
                     filt[start_idx:end_idx + 1] = np.linspace(r_left, r_right, steps)
                     i = end_idx + 1
                 else:
-                    # 배열 끝(후방)까지 외벽이 이어진 경우: r_left 값으로 평탄화
-                    filt[start_idx:] = r_left
+                    # 반대쪽 배리어(하강 에지)가 없으면 열린 공간이므로 덮어쓰지 않고 종료
                     break
             else:
                 i += 1
 
-        # 2. Backward Scan: 배열 시작점(우측 후방)부터 외벽으로 시작하여 배리어로 떨어지는 경우 처리
-        for j in range(0, n - 1):
+        # 2. Backward Scan: 배열 시작점(우측 후방)의 짧은 외벽 오버플로우만 보정 (넓은 열린 구간 붕괴 방지)
+        for j in range(0, min(n - 1, 45)):
             if filt[j] - filt[j + 1] > self.jump_thresh and filt[j + 1] < self.max_barrier_dist:
                 if not self._is_narrow_obstacle(filt, j + 1) and filt[0] >= self.min_overflow_dist:
                     filt[0:j + 1] = filt[j + 1]
                 break
+
+        if self.use_kalman:
+            filt = self._kalman_gating(filt)
 
         return filt
 
